@@ -4,7 +4,7 @@ All notable changes to the Aeolus integration are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.7.7] - 2026-12-15
 
 ### Fixed
 - A command the device never acted on is now re-sent. Aeolus sent each on or
