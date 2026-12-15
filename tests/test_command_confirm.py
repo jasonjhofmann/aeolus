@@ -8,17 +8,14 @@ without effect, which are the three ways a real device answers.
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import Any
 
-from homeassistant.config_entries import ConfigSubentryData
+from fakes import FAN, FAN_B, FakeSwitches
+from fakes import kinds as _kinds
+from fakes import setup_zone as _setup
 from homeassistant.const import SERVICE_CLOSE_COVER, SERVICE_OPEN_COVER
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_mock_service,
-)
+from pytest_homeassistant_custom_component.common import async_mock_service
 
 from custom_components.aeolus.const import (
     COMMAND_RETRY_BASE_SEC,
@@ -26,85 +23,12 @@ from custom_components.aeolus.const import (
     COMMAND_STALLED_ATTEMPTS,
     CONF_ACTUATOR_ENTITIES,
     CONF_ACTUATOR_ENTITY,
-    CONF_CO2_SENSORS,
     CONF_OVERRIDE_GRACE_MIN,
-    DOMAIN,
     Mechanism,
 )
 from custom_components.aeolus.diagnostics import async_get_config_entry_diagnostics
 from custom_components.aeolus.engine import OVERRIDE_WINDOW, AeolusEngine
 from custom_components.aeolus.models import Actuator
-
-FAN = "input_boolean.fan"
-FAN_B = "input_boolean.fan_b"
-
-
-class FakeSwitches:
-    """Stand-in on/off devices. Per entity, a command can work ("ok"), raise
-    ("raise"), or return without changing anything ("drop").
-
-    They live in the input_boolean domain because Aeolus sets up its own switch
-    platform, which would replace handlers registered under `switch`."""
-
-    def __init__(self, hass: HomeAssistant, *entity_ids: str, state: str = "off"):
-        self.hass = hass
-        self.mode: dict[str, str] = dict.fromkeys(entity_ids, "ok")
-        self.calls: list[tuple[str, str]] = []
-        for entity_id in entity_ids:
-            hass.states.async_set(entity_id, state)
-        hass.services.async_register("input_boolean", "turn_on", self._handle)
-        hass.services.async_register("input_boolean", "turn_off", self._handle)
-
-    async def _handle(self, call: ServiceCall) -> None:
-        entity_id = call.data["entity_id"]
-        self.calls.append((call.service, entity_id))
-        mode = self.mode[entity_id]
-        if mode == "raise":
-            raise HomeAssistantError("device did not answer")
-        if mode == "ok":
-            self.hass.states.async_set(
-                entity_id, "on" if call.service == "turn_on" else "off"
-            )
-
-    def sent(self, service: str) -> int:
-        return sum(1 for name, _ in self.calls if name == service)
-
-
-async def _setup(hass: HomeAssistant, **actuator: Any):
-    """One Space with high CO2 and one exhaust actuator wired into its CO2 tier."""
-    hass.states.async_set("sensor.z_co2", "1200")
-    data: dict[str, Any] = {"mechanism": "exhaust", **actuator}
-    if CONF_ACTUATOR_ENTITIES not in data:
-        data.setdefault(CONF_ACTUATOR_ENTITY, FAN)
-    entry = MockConfigEntry(
-        domain=DOMAIN,
-        unique_id=DOMAIN,
-        data={},
-        subentries_data=[
-            ConfigSubentryData(
-                subentry_type="space",
-                title="Zone",
-                unique_id=None,
-                data={
-                    CONF_CO2_SENSORS: ["sensor.z_co2"],
-                    "target_ppm": 800,
-                    "high_ppm": 1000,
-                },
-            ),
-            ConfigSubentryData(
-                subentry_type="actuator", title="Fan", unique_id=None, data=data
-            ),
-        ],
-    )
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    engine = entry.runtime_data.engine
-    return entry, engine, next(iter(engine.actuators))
-
-
-def _kinds(engine) -> list[str]:
-    return [a.action for a in engine.recent_actions]
 
 
 async def test_failed_on_command_is_resent_until_it_lands(hass: HomeAssistant) -> None:
@@ -243,11 +167,12 @@ async def test_manual_change_after_confirmation_still_overrides(
     assert dev.sent("turn_on") == 1  # not fought
 
 
-async def test_device_turned_on_by_hand_is_never_turned_off(
+async def test_confirmed_off_is_not_sent_again_when_someone_turns_the_device_on(
     hass: HomeAssistant,
 ) -> None:
-    """Only Aeolus's own unconfirmed command is re-sent. A device someone turned
-    on after a confirmed off stays on, even once the override window is over."""
+    """Only Aeolus's own unconfirmed command is re-sent. Once an OFF has been
+    confirmed, a device someone then turns on is not sent that OFF again, even
+    after the override window is over."""
     dev = FakeSwitches(hass, FAN)
     _, engine, aid = await _setup(hass)
     t0 = dt_util.utcnow()
@@ -373,7 +298,7 @@ async def test_matching_device_ends_the_wait_even_without_a_state_event(
     engine.command_actuator(aid, True, t0)
     await hass.async_block_till_done()
     rt = engine.actuator_runtime(aid)
-    rt.awaiting_confirm, rt.send_attempts = True, 1  # as if the report was missed
+    rt.unconfirmed, rt.send_attempts = frozenset({FAN}), 1  # the report was missed
 
     engine.command_actuator(aid, True, t0 + timedelta(minutes=5))
     await hass.async_block_till_done()

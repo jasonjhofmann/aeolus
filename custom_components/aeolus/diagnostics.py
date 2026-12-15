@@ -40,8 +40,10 @@ def _actuator_runtime(rt: ActuatorRuntime | None) -> dict[str, Any]:
         "last_change": _dt(rt.last_change),
         "last_command_sent": _dt(rt.last_command_sent),
         # Command confirmation (FR-L5c): still waiting for the device to report
-        # the commanded state, and how many sends have gone unanswered.
+        # the commanded state, which entities have not, and how many sends have
+        # gone unanswered.
         "awaiting_confirm": rt.awaiting_confirm,
+        "unconfirmed_entities": sorted(rt.unconfirmed),
         "send_attempts": rt.send_attempts,
         "overridden_until": _dt(rt.overridden_until),
         "divergence_since": _dt(rt.divergence_since),
@@ -94,7 +96,7 @@ async def async_get_config_entry_diagnostics(
                 "available": engine.space_available(sid),
                 "effective_ach": engine.space_effective_ach(sid),
                 "time_to_target_min": engine.space_time_to_target_min(sid),
-                "active_actuators": engine.space_active_actuator_names(sid),
+                "active_actuators": engine.space_active_actuator_names(sid, now),
                 "driving_metrics": [k.value for k in engine.space_driving_metrics(sid)],
                 "metrics": metrics,
             }

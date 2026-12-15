@@ -107,6 +107,20 @@ CONVERGENCE_SLOPE_PPM_PER_MIN: Final = 1.0
 COMMAND_RETRY_BASE_SEC: Final = 60
 COMMAND_RETRY_MAX_SEC: Final = 900
 COMMAND_STALLED_ATTEMPTS: Final = 4
+# An "off" that directly follows a state Aeolus could not read (no state,
+# unknown, unavailable) is not believed until it has held this long, or the
+# actuator's override confirmation window if that is longer. A wrapper entity
+# (a template fan, a group) says "off" until the device behind it has loaded,
+# which can take a few setup retries, and a cloud device can come back through
+# "off" on the way to its true state.
+OFF_VERIFY_SEC: Final = 300
+
+# --- Command-state persistence (FR-L5d) -------------------------------------
+# What Aeolus has commanded each actuator to do is kept in .storage, so a reload
+# or a restart does not make it forget which devices it started. It changes only
+# when a command or an override does, so the delay is short.
+RUNTIME_STORE_VERSION: Final = 1
+RUNTIME_STORE_SAVE_DELAY_SEC: Final = 1.0
 
 # --- Action history (FR-U2 explainability extension) ------------------------
 # Aeolus fires this HA event on each operator-relevant decision (actuator on/off,

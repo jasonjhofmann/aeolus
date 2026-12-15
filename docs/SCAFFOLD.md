@@ -45,8 +45,9 @@ aeolus/
 │       │                           #   (add + reconfigure); graduated PM/AQI tier wizard
 │       ├── engine.py               # the push Engine: source + actuator state subscriptions,
 │       │                           #   per-space EMA/slope, command_actuator (min on/off, rearm,
-│       │                           #   command confirmation + retry, override detection),
-│       │                           #   control tick, live add/remove
+│       │                           #   command confirmation + retry, override detection
+│       │                           #   and resume), saved command state, control tick,
+│       │                           #   live add/remove
 │       ├── models.py               # dataclasses: Space, Actuator, Influence, Metric, Tier,
 │       │                           #   AeolusData, typed AeolusConfigEntry
 │       ├── ema.py                  # time-aware EMA + slope tracker — pure, unit-tested

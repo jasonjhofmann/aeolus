@@ -95,18 +95,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: AeolusConfigEntry) -> bo
     spaces, actuators = _parse_subentries(entry)
     engine = AeolusEngine(hass, entry.entry_id, spaces, actuators)
     entry.runtime_data = AeolusData(engine=engine)
-    # Restore the persisted action ring (FR-U2) before the engine starts ticking,
-    # so the history survives restarts; flush it back on unload.
+    # Restore the persisted action ring (FR-U2) and the command state (FR-L5d)
+    # before the engine starts ticking, so the history survives restarts and the
+    # engine still knows which devices it started; flush both back on unload.
     await engine.async_load_actions()
+    await engine.async_load_runtime()
     engine.async_start()
     entry.async_on_unload(engine.async_stop)
     entry.async_on_unload(engine.async_save_actions)
+    entry.async_on_unload(engine.async_save_runtime)
     # Handle subentry changes live: a newly-added Space/Actuator is brought online
     # without a reload (dynamic-devices), a removed one is dropped (stale-devices),
     # and a reconfigure of an existing subentry reloads so its edited data re-parses.
     entry.async_on_unload(entry.add_update_listener(_async_handle_subentry_change))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Only now start commanding: the platforms above restore the Management
+    # switch and each Space's Mode, and the first decision must honor them.
+    engine.async_begin_control()
 
     # repair-issues: once HA has finished starting (so a not-yet-loaded source
     # isn't mistaken for a deleted one), surface any configured source/actuator

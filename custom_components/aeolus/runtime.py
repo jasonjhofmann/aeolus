@@ -19,6 +19,39 @@ def _opt_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _iso(value: datetime | None) -> str | None:
+    return None if value is None else value.isoformat()
+
+
+def _stored_time(value: object) -> datetime | None:
+    """Parse a stored timestamp. None stays None; anything that is not an
+    offset-aware ISO time raises ValueError, so the whole record is refused."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("timestamp is not text")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp has no UTC offset")
+    return parsed
+
+
+def _stored_ids(value: object) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError("not a list of entity ids")
+    return frozenset(value)
+
+
+def _stored_int(value: object, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("not a whole number")
+    if not low <= value <= high:
+        raise ValueError("out of range")
+    return value
+
+
 @dataclass(slots=True)
 class MetricRuntime:
     """Live derived state for ONE metric of a Space (FR-P/FR-T)."""
@@ -93,8 +126,9 @@ class AeolusAction:
     """
 
     ts: datetime
-    # actuator_on | actuator_off | override | veto_engaged | veto_cleared |
-    # runtime_capped | command_retry | command_stalled | command_confirmed
+    # actuator_on | actuator_off | override | override_ended | veto_engaged |
+    # veto_cleared | runtime_capped | command_retry | command_stalled |
+    # command_confirmed
     action: str
     message: str
     actuator_id: str | None = None
@@ -152,11 +186,23 @@ class ActuatorRuntime:
     divergence_since: datetime | None = (
         None  # state≠command since (override confirmation, FR-L7b)
     )
-    # Command confirmation (FR-L5c): set when a command goes out and cleared once
-    # every entity reports the commanded on/off state. While set, a differing
-    # state means the command has not taken effect — it is re-sent, and it is not
-    # a manual override. `send_attempts` counts the sends still unanswered.
-    awaiting_confirm: bool = False
+    # Command confirmation (FR-L5c), kept per entity: the entities that have not
+    # yet answered the on/off state last commanded. A differing report from one
+    # of them means the command has not taken effect there — it is re-sent, and
+    # it is not a manual override. An entity that has answered is back under
+    # normal override detection, so one unreachable member of a group cannot
+    # hide a manual change to the others. `send_attempts` counts the sends still
+    # unanswered.
+    unconfirmed: frozenset[str] = frozenset()
+    # The unconfirmed entities that were unreachable when the command last went
+    # out. Home Assistant drops a call to an unavailable entity, so nothing was
+    # delivered: the command is sent again as soon as the entity can be reached,
+    # whatever state it comes back in.
+    undelivered: frozenset[str] = frozenset()
+    # Entities the ON of the current run has reached: reachable when an ON went
+    # out, or seen on since. The OFF that ends the run is owed to these, even
+    # if a later re-send to one of them is itself still unanswered.
+    reached: frozenset[str] = frozenset()
     send_attempts: int = 0
     # Spaces (by id) the outdoor-AQ veto applied to at the last evaluation, for
     # transition logging. Per Space: each has its own threshold (FR-G3).
@@ -165,3 +211,56 @@ class ActuatorRuntime:
     @property
     def commanded_on(self) -> bool:
         return self.commanded_setpoint > 0
+
+    @property
+    def awaiting_confirm(self) -> bool:
+        """True while any entity has yet to answer the last command."""
+        return bool(self.unconfirmed)
+
+    def to_store(self) -> dict[str, object]:
+        """The command state worth keeping across a reload or restart (FR-L5d).
+
+        Left out on purpose: the last-seen veto set, which is recomputed on the
+        first evaluation.
+        """
+        return {
+            "commanded_setpoint": self.commanded_setpoint,
+            "on_since": _iso(self.on_since),
+            "last_change": _iso(self.last_change),
+            "last_command_sent": _iso(self.last_command_sent),
+            "overridden_until": _iso(self.overridden_until),
+            "divergence_since": _iso(self.divergence_since),
+            "unconfirmed": sorted(self.unconfirmed),
+            "undelivered": sorted(self.undelivered),
+            "reached": sorted(self.reached),
+            "send_attempts": self.send_attempts,
+        }
+
+    @classmethod
+    def from_store(cls, data: object) -> ActuatorRuntime | None:
+        """Rebuild from :meth:`to_store`. None if any field is unusable: an
+        actuator that starts from defaults is always safe, a half-read one is not.
+        """
+        if not isinstance(data, dict):
+            return None
+        try:
+            sent = _stored_time(data.get("last_command_sent"))
+            unconfirmed = _stored_ids(data.get("unconfirmed"))
+            if sent is None:
+                unconfirmed = frozenset()  # a wait needs the send it waits on
+            return cls(
+                commanded_setpoint=_stored_int(data.get("commanded_setpoint"), 0, 100),
+                on_since=_stored_time(data.get("on_since")),
+                last_change=_stored_time(data.get("last_change")),
+                last_command_sent=sent,
+                overridden_until=_stored_time(data.get("overridden_until")),
+                divergence_since=_stored_time(data.get("divergence_since")),
+                unconfirmed=unconfirmed,
+                undelivered=_stored_ids(data.get("undelivered")) & unconfirmed,
+                reached=_stored_ids(data.get("reached")),
+                send_attempts=_stored_int(data.get("send_attempts", 0), 0, 10**9)
+                if unconfirmed
+                else 0,
+            )
+        except ValueError:
+            return None

@@ -39,6 +39,8 @@ def evaluate(engine: AeolusEngine, now: datetime) -> None:
         return  # master switch off → stop managing (leaves devices as-is)
 
     desired: dict[str, int] = {act_id: 0 for act_id in engine.actuators}
+    # Setpoints kept only because a metric has had no reading since start.
+    held: dict[str, int] = {}
     for space_id, space in engine.spaces.items():
         srt = engine.space_runtime(space_id)
         if srt is None:
@@ -52,6 +54,12 @@ def evaluate(engine: AeolusEngine, now: datetime) -> None:
                 continue
             mrt = srt.metrics[midx]
             if is_stale(mrt.member_seen, now):
+                if not mrt.member_seen and engine.awaiting_first_readings(now):
+                    # No reading since Aeolus started: the sensor has not loaded
+                    # yet, which is not the same as one gone quiet. Start nothing,
+                    # but keep running what this metric had running (FR-L5d).
+                    active = _hold_running(engine, space, metric, mrt, held) or active
+                    continue
                 mrt.active_tier = -1  # FR-G5: never actuate blind; clear the latch
                 continue
             value = mrt.value
@@ -103,7 +111,11 @@ def evaluate(engine: AeolusEngine, now: datetime) -> None:
                     )
         if engine.actuator_is_overridden(act_id, now):
             continue  # yield to the human/automation (FR-L7)
-        setpoint = desired[act_id]
+        setpoint = max(desired[act_id], held.get(act_id, 0))
+        # Kept by the startup hold alone: no reading asks for it, so it is left
+        # exactly as it is. No command, no re-send, no re-arm — only the runtime
+        # cap below may still stop it (FR-G5: never actuate blind).
+        hold_only = desired[act_id] == 0 and act_id in held
         if (
             setpoint > 0
             and art is not None
@@ -121,7 +133,41 @@ def evaluate(engine: AeolusEngine, now: datetime) -> None:
             )
             engine.record_action("runtime_capped", actuator=act, now=now)
             setpoint = 0
+            hold_only = False
+        if hold_only:
+            continue
         engine.command_actuator(act_id, setpoint, now)
+
+
+def _hold_running(
+    engine: AeolusEngine,
+    space: Space,
+    metric: Metric,
+    mrt: MetricRuntime,
+    held: dict[str, int],
+) -> bool:
+    """Note the actuators this metric had running before the start, at the
+    setpoint they already have, so they are not switched off for want of a
+    reading. Nothing is started, and the usual gates still apply: the per-metric
+    switch, capability and the outdoor-air veto. An actuator started since the
+    start is not held: whatever started it will also stop it. True if anything
+    was held."""
+    if not mrt.manage:
+        return False
+    any_held = False
+    for tier in metric.tiers:
+        for act_id in tier.setpoints:
+            act = engine.actuators.get(act_id)
+            art = engine.actuator_runtime(act_id)
+            if act is None or art is None or not art.commanded_on:
+                continue
+            if not engine.running_since_before_start(art):
+                continue
+            if not _actuator_eligible(engine, act, space, metric):
+                continue
+            held[act_id] = max(held.get(act_id, 0), art.commanded_setpoint)
+            any_held = True
+    return any_held
 
 
 def _active_tier(metric: Metric, mrt: MetricRuntime, value: float) -> int | None:

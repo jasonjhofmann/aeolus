@@ -27,6 +27,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
 )
 from homeassistant.core import (
+    CoreState,
     Event,
     EventStateChangedData,
     EventStateReportedData,
@@ -40,6 +41,7 @@ from homeassistant.helpers.event import (
     async_track_state_report_event,
     async_track_time_interval,
 )
+from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -59,10 +61,14 @@ from .const import (
     DEFAULT_MIN_OFF_SEC,
     DEFAULT_MIN_ON_SEC,
     DEFAULT_RELEASE_FRACTION,
+    DEFAULT_STALE_AFTER_SEC,
     DOMAIN,
     EVENT_AEOLUS_ACTION,
     METRIC_FLOOR,
     METRIC_LABEL,
+    OFF_VERIFY_SEC,
+    RUNTIME_STORE_SAVE_DELAY_SEC,
+    RUNTIME_STORE_VERSION,
     Aggregation,
     MetricKind,
     SpaceMode,
@@ -98,6 +104,10 @@ OVERRIDE_WINDOW = timedelta(minutes=30)
 # and a cover's opening/closing, which it passes through while carrying out
 # Aeolus's own command.
 _UNSETTLED_STATES = (STATE_UNKNOWN, STATE_UNAVAILABLE, STATE_OPENING, STATE_CLOSING)
+
+
+def _not_after(value: datetime | None, limit: datetime) -> datetime | None:
+    return value if value is None or value <= limit else limit
 
 
 def signal_space_update(entry_id: str, space_id: str) -> str:
@@ -147,6 +157,36 @@ class AeolusEngine:
         # Created lazily (a load/save call site) so the engine can still be
         # constructed without a real hass — Store() needs a live instance.
         self._action_store: Store[list[dict[str, Any]]] | None = None
+        # Per-actuator command state, kept in .storage so a reload or restart does
+        # not forget which devices Aeolus started (FR-L5d). `_restored_runtime` is
+        # what was read back, consumed as each actuator's runtime is built;
+        # `_saved_runtime` is the last snapshot handed to the store, so the disk
+        # is written only when the state changes.
+        self._command_store: Store[dict[str, Any]] | None = None
+        self._restored_runtime: dict[str, ActuatorRuntime] = {}
+        self._saved_runtime: dict[str, Any] | None = None
+        # Actuator entities Aeolus has no settled state for: not reported since
+        # start, or unreachable when an override ended. Their next settled report
+        # says where the device IS, not that someone has just changed it.
+        self._unreported: set[str] = set()
+        # Last settled on/off state per actuator entity. A report equal to it is
+        # an attribute update, not a change of state. Forgotten while a cover
+        # travels, so wherever it comes to rest counts as a change.
+        self._last_on: dict[str, bool] = {}
+        # Entities whose current "off" directly followed a state Aeolus could
+        # not read (none, unknown, unavailable), with when that "off" began. It
+        # is not believed until it has held (_off_is_trusted).
+        self._unverified_off: dict[str, datetime] = {}
+        # Actuators Aeolus has on whose device said "off" in a first report.
+        # Settled once that "off" can be believed (_settle_found_off).
+        self._found_off: set[str] = set()
+        # When Home Assistant finished starting, if Aeolus was set up before it.
+        self._ha_started_at: datetime | None = None
+        # Control starts only once the platforms have restored the Management
+        # switch and each Space's Mode (async_begin_control). Until then nothing
+        # is evaluated, so a paused Aeolus stays paused across a restart.
+        self._control_ready = False
+        self._started_at: datetime | None = None
         # sensor_id → [(space_id, metric_index)] it feeds (FR-P).
         self._sensor_to_metric: dict[str, list[tuple[str, int]]] = {}
         self._actuator_by_entity: dict[str, str] = {}
@@ -180,9 +220,119 @@ class AeolusEngine:
         self._runtime[space_id] = SpaceRuntime(metrics=mruns, primary=primary)
 
     def _init_actuator_runtime(self, act_id: str, act: Actuator) -> None:
-        self._act_runtime[act_id] = ActuatorRuntime()
+        rt = self._restored_runtime.pop(act_id, None) or ActuatorRuntime()
+        self._act_runtime[act_id] = rt
         for entity_id in act.entities or [act.entity_id]:
             self._actuator_by_entity[entity_id] = act_id  # multi-entity (FR-P8)
+            # A device with no settled state yet (usual at startup, before its own
+            # integration has loaded) is judged on its first report instead.
+            if (is_on := self._entity_on(entity_id)) is None:
+                self._unreported.add(entity_id)
+            else:
+                self._last_on[entity_id] = is_on
+                state = self.hass.states.get(entity_id)
+                if not is_on and state is not None:
+                    # All Aeolus knows is how long it has said so. One that has
+                    # only just said so (a restart) is verified like any other.
+                    self._unverified_off[entity_id] = state.last_changed
+        self._square_with_device(act_id, dt_util.utcnow())
+
+    def _square_with_device(self, act_id: str, now: datetime) -> None:
+        """Note a device Aeolus has on that turns out to be off, when that is
+        news rather than a change someone made: on reading saved state, and on
+        the first report from a device Aeolus had lost sight of.
+
+        Nothing is done about it yet. A wrapper entity (a template fan, a group)
+        says "off" until the device behind it has loaded, and a cloud device can
+        come back through "off" on its way to its true state. _settle_found_off
+        acts once the "off" has held long enough to be believed.
+
+        Left alone while someone is being yielded to, or may be (a divergence
+        inside its grace period): then the override rules decide."""
+        rt = self._act_runtime[act_id]
+        if (
+            not rt.commanded_on
+            or rt.divergence_since is not None
+            or self.actuator_is_overridden(act_id, now)
+        ):
+            return
+        act = self.actuators[act_id]
+        if any(
+            self._entity_on(entity_id) is False
+            for entity_id in act.entities or [act.entity_id]
+        ):
+            self._found_off.add(act_id)
+
+    def _off_is_trusted(self, entity_id: str, now: datetime) -> bool:
+        """Can this entity's "off" be believed yet?
+
+        Not while Home Assistant is still starting. And an "off" that directly
+        followed a state Aeolus could not read has to hold first, for
+        OFF_VERIFY_SEC or the actuator's override confirmation window when that
+        is longer: a wrapper entity says "off" until the device behind it has
+        loaded, and a cloud device can come back through "off" on the way to
+        its true state. Until then that "off" neither answers an OFF command nor
+        shows that a device Aeolus had on has stopped."""
+        since = self._unverified_off.get(entity_id)
+        if since is None:
+            return True
+        if self.hass.state is not CoreState.running:
+            return False
+        if self._ha_started_at is not None and self._ha_started_at > since:
+            since = self._ha_started_at
+        hold = timedelta(seconds=OFF_VERIFY_SEC)
+        act = self.actuators.get(self._actuator_by_entity.get(entity_id, ""))
+        if act is not None and act.override_grace > hold:
+            hold = act.override_grace
+        return now - since >= hold
+
+    def _settle_found_off(self, now: datetime) -> None:
+        """Accept as off a device Aeolus had on that was found off, once that
+        "off" can be believed (FR-L5d). The controller then decides afresh: it
+        starts the device again, as a new run, if a Space still needs it. If
+        the device came on meanwhile, it had been running all along."""
+        for act_id in list(self._found_off):
+            rt = self._act_runtime.get(act_id)
+            act = self.actuators.get(act_id)
+            if (
+                rt is None
+                or act is None
+                or not rt.commanded_on
+                or self.actuator_is_overridden(act_id, now)
+            ):
+                self._found_off.discard(act_id)
+                continue
+            if rt.divergence_since is not None:
+                continue  # a possible manual change is being timed: decide after
+            states = {
+                entity_id: self._entity_on(entity_id)
+                for entity_id in act.entities or [act.entity_id]
+            }
+            off = [entity_id for entity_id, state in states.items() if state is False]
+            if not off:
+                if all(state is True for state in states.values()):
+                    self._found_off.discard(act_id)
+                continue  # an entity that is not reporting is judged when it does
+            if not all(self._off_is_trusted(entity_id, now) for entity_id in off):
+                continue
+            self._found_off.discard(act_id)
+            if rt.unconfirmed:
+                # An ON is still out, so the device may be about to answer it:
+                # after a reload, a slow device that has not reported yet, or
+                # the other member of a group. Keep the command and have the
+                # ON re-sent to these too; resetting to off here would turn
+                # that late answer into someone's manual change.
+                rt.unconfirmed = rt.unconfirmed | frozenset(off)
+                rt.send_attempts = max(rt.send_attempts, 1)
+            elif self._reconcile_lost_on(act, rt):
+                _LOGGER.info(
+                    "Aeolus: %s was on under Aeolus and is off — starting from off",
+                    act.name,
+                )
+
+    @callback
+    def _on_ha_started(self, hass: HomeAssistant) -> None:
+        self._ha_started_at = dt_util.utcnow()
 
     @callback
     def _resubscribe_sources(self) -> None:
@@ -222,6 +372,9 @@ class AeolusEngine:
 
     @callback
     def async_start(self) -> None:
+        """Build the runtime state and start listening. Nothing is commanded
+        until async_begin_control."""
+        self._started_at = dt_util.utcnow()
         for space_id, space in self.spaces.items():
             self._init_space_runtime(space_id, space)
         for act_id, act in self.actuators.items():
@@ -234,11 +387,42 @@ class AeolusEngine:
             self._space_available[space_id] = self.space_available(space_id)
 
         self._resubscribe_actuators()
+        self._restored_runtime.clear()  # anything left belongs to no actuator
+        if self.hass.state is not CoreState.running:
+            self._unsubs.append(async_at_started(self.hass, self._on_ha_started))
+        self._persist_runtime_if_changed()
 
         self._unsubs.append(
             async_track_time_interval(
                 self.hass, self._async_tick, timedelta(seconds=DEFAULT_CONTROL_TICK_SEC)
             )
+        )
+
+    @callback
+    def async_begin_control(self) -> None:
+        """Start deciding and commanding. Called once the entry's platforms are
+        set up, because they restore what the first decision depends on: the
+        Management switch (paused) and each Space's Mode. Evaluating before that
+        would act on defaults — commanding devices while Aeolus is switched off."""
+        self._control_ready = True
+        self._evaluate(dt_util.utcnow())
+
+    def awaiting_first_readings(self, now: datetime) -> bool:
+        """True for the stale-sensor timeout after start. In that time a metric
+        with no reading yet is one whose sensor has not loaded, not one that has
+        gone quiet: the controller holds what is already running instead of
+        switching it off, exactly as it would for a sensor silent that long."""
+        return self._started_at is not None and now - self._started_at < timedelta(
+            seconds=DEFAULT_STALE_AFTER_SEC
+        )
+
+    def running_since_before_start(self, rt: ActuatorRuntime) -> bool:
+        """True for an actuator Aeolus has had on since before this start (its
+        state was read back). Only those are held while readings are awaited."""
+        return (
+            self._started_at is not None
+            and rt.on_since is not None
+            and rt.on_since < self._started_at
         )
 
     # --- dynamic add/remove (dynamic-devices, stale-devices) -------------
@@ -298,6 +482,10 @@ class AeolusEngine:
         if act is not None:
             for entity_id in act.entities or [act.entity_id]:
                 self._actuator_by_entity.pop(entity_id, None)
+                self._unreported.discard(entity_id)
+                self._last_on.pop(entity_id, None)
+                self._unverified_off.pop(entity_id, None)
+        self._found_off.discard(act_id)
         for space in self.spaces.values():
             for metric in space.metrics:
                 for tier in metric.tiers:
@@ -328,6 +516,7 @@ class AeolusEngine:
 
     @callback
     def async_stop(self) -> None:
+        self._control_ready = False
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -410,28 +599,98 @@ class AeolusEngine:
     # --- actuator command + override detection ---------------------------
     @callback
     def _on_actuator_event(self, event: Event[EventStateChangedData]) -> None:
+        self._handle_actuator_event(event)
+        self._persist_runtime_if_changed()
+
+    @callback
+    def _handle_actuator_event(self, event: Event[EventStateChangedData]) -> None:
         new_state = event.data.get("new_state")
         if new_state is None:
             return
-        act_id = self._actuator_by_entity.get(new_state.entity_id)
+        entity_id = new_state.entity_id
+        act_id = self._actuator_by_entity.get(entity_id)
         if act_id is None:
             return
         rt = self._act_runtime[act_id]
-        # Ignore non-terminal states: UNKNOWN/UNAVAILABLE, and a cover's transient
-        # OPENING/CLOSING — which occur DURING Aeolus's own open/close command and
-        # would otherwise read as "off" and self-trigger a false manual override.
-        if new_state.state in _UNSETTLED_STATES:
-            return
-        actual_on = new_state.state in (STATE_ON, STATE_OPEN)
         act = self.actuators[act_id]
         now = dt_util.utcnow()
-        if rt.awaiting_confirm:
-            # Aeolus's own command is still unanswered (FR-L5c). Reaching the
-            # commanded state confirms it. Any other report means the command has
-            # not taken effect yet, which is not a manual override: the device was
-            # never where Aeolus put it. command_actuator re-sends it.
-            if self._actuator_confirmed(act, rt.commanded_on):
-                self._confirm_command(act, rt, now)
+        state = new_state.state
+        # Non-terminal states settle nothing: UNKNOWN/UNAVAILABLE, and a cover's
+        # transient OPENING/CLOSING — which occur DURING Aeolus's own open/close
+        # command and would otherwise read as "off" and look like an override.
+        settled = state not in _UNSETTLED_STATES
+        actual_on = state in (STATE_ON, STATE_OPEN)
+        # What kind of report this is. The first one from a device Aeolus had no
+        # settled state for says where it is. One that differs from the last
+        # settled state is a change. Anything else (an attribute update) is not.
+        first_report = settled and entity_id in self._unreported
+        changed = settled and self._last_on.get(entity_id) is not actual_on
+        if settled:
+            self._unreported.discard(entity_id)
+            self._last_on[entity_id] = actual_on
+        elif state in (STATE_OPENING, STATE_CLOSING):
+            self._last_on.pop(entity_id, None)  # moving: where it stops is a change
+        if settled and not actual_on:
+            # An "off" straight after a state Aeolus could not read has to be
+            # verified (_off_is_trusted). One exception: an "off" that began
+            # after Aeolus's last on/off command to this actuator, with the
+            # device not seen on since, stays on its own clock through further
+            # dropouts, or a device that blips every few minutes would never be
+            # believed. An "off" from before that command proves nothing: the
+            # command may have reached the device without it reporting.
+            old_state = event.data.get("old_state")
+            unreadable = old_state is None or old_state.state in (
+                STATE_UNKNOWN,
+                STATE_UNAVAILABLE,
+            )
+            since = self._unverified_off.get(entity_id)
+            commanded = rt.last_change
+            stale = since is None or (commanded is not None and since < commanded)
+            if unreadable and stale:
+                self._unverified_off[entity_id] = now
+        elif settled or state in (STATE_OPENING, STATE_CLOSING):
+            self._unverified_off.pop(entity_id, None)
+
+        if entity_id in rt.unconfirmed:
+            # Aeolus's own command to this entity is still unanswered (FR-L5c).
+            # Its answer ends the wait. Any other report means the command has
+            # not taken effect yet, which is not a manual override: the device
+            # was never where Aeolus put it. command_actuator re-sends it.
+            # An "off" that cannot be believed yet is not the answer either
+            # (_off_is_trusted): that is what a device shows first when it comes
+            # back from a dropout the OFF was sent into.
+            if self._answers(state, rt.commanded_on) and (
+                rt.commanded_on or self._off_is_trusted(entity_id, now)
+            ):
+                rt.unconfirmed = rt.unconfirmed - {entity_id}
+                rt.undelivered = rt.undelivered - {entity_id}
+                if rt.commanded_on:
+                    rt.reached = rt.reached | {entity_id}
+                if not rt.unconfirmed:
+                    self._confirm_command(act, rt, now)
+            return
+        if not settled:
+            return
+        if first_report:
+            self._square_with_device(act_id, now)
+            return
+        if not changed:
+            return
+        if self.actuator_is_overridden(act_id, now):
+            # Touched again while Aeolus is already yielding: the window runs
+            # from the latest change, so Aeolus never undoes something a person
+            # did a minute ago just because an earlier window ran out.
+            rt.overridden_until = now + OVERRIDE_WINDOW
+            rt.divergence_since = None
+            _LOGGER.info(
+                "Aeolus: %s changed again during a manual override — yielding "
+                "control for another %d min",
+                act.name,
+                OVERRIDE_WINDOW.total_seconds() // 60,
+            )
+            self.record_action(
+                "override", actuator=act, reason="manual change detected", now=now
+            )
             return
         # If reality diverges from what Aeolus commanded, a human/automation did it
         # → yield control for a window (FR-L7). With an override grace (FR-L7b), the
@@ -566,6 +825,8 @@ class AeolusEngine:
             return f"{who} off{f' — {reason}' if reason else ''}"
         if action == "override":
             return f"{who} — manual override, yielding control"
+        if action == "override_ended":
+            return f"{who} — manual override ended, Aeolus back in control"
         if action == "veto_engaged":
             return f"{who} — outdoor-air veto engaged{where} (outdoor PM high)"
         if action == "veto_cleared":
@@ -668,6 +929,12 @@ class AeolusEngine:
         if rt.last_change is not None:
             elapsed = now - rt.last_change
             if crossing_on and elapsed < self.min_off:
+                # Still commanded off. If that OFF has not been answered (the
+                # runtime cap's, say, was lost), keep at it through the hold: the
+                # ON that follows would otherwise find the device still running
+                # and the cap would never have stopped it.
+                if rt.unconfirmed:
+                    self._retry_unconfirmed(act_id, now)
                 _LOGGER.debug(
                     "Aeolus: %s on held by min-off (%ds of %ds elapsed)",
                     act.name,
@@ -684,11 +951,17 @@ class AeolusEngine:
                 )
                 return
         rt.commanded_setpoint = setpoint
+        never_on: frozenset[str] = frozenset()
         if crossing_on or crossing_off:  # speed changes don't reset the cycle clock
             rt.last_change = now
             rt.on_since = now if setpoint > 0 else None
             # A new on/off command starts its own wait for confirmation (FR-L5c).
-            rt.awaiting_confirm = False
+            # Entities the ON never reached are remembered for the OFF.
+            if crossing_off:
+                never_on = rt.unconfirmed - rt.reached
+            else:
+                rt.reached = frozenset()  # a new run
+            rt.unconfirmed = frozenset()
             rt.send_attempts = 0
             # The on/off transition is the operator-relevant event (we drive real
             # hardware); speed-only changes and rearm re-sends stay at DEBUG.
@@ -708,7 +981,7 @@ class AeolusEngine:
                 )
             else:
                 self.record_action("actuator_off", actuator=act, setpoint=0, now=now)
-        self._send_command(act, setpoint, now)
+        self._send_command(act, setpoint, now, never_on=never_on)
 
     def _resolve_setpoint(self, act: Actuator, level: int | bool) -> int:
         """bool → setpoint (True: a fan's on-speed, else full on; False: off);
@@ -722,25 +995,61 @@ class AeolusEngine:
         return max(0, min(100, int(level)))
 
     def _send_command(
-        self, act: Actuator, setpoint: int, now: datetime, *, retry: bool = False
+        self,
+        act: Actuator,
+        setpoint: int,
+        now: datetime,
+        *,
+        retry: bool = False,
+        never_on: frozenset[str] = frozenset(),
     ) -> None:
         """Drive every entity of the actuator to `setpoint` and stamp the send time
-        (FR-P7 variable drive, FR-P8 multi-entity group)."""
+        (FR-P7 variable drive, FR-P8 multi-entity group).
+
+        `never_on` (an OFF only): entities that never answered the ON before it.
+        """
         rt = self._act_runtime[act.subentry_id]
         rt.last_command_sent = now
-        # Start waiting for the device to report the commanded state (FR-L5c),
-        # unless it is there already. This has to be settled BEFORE the calls go
-        # out: a local device can report back before this method returns.
-        if self._actuator_confirmed(act, setpoint > 0):
-            rt.awaiting_confirm = False
-            rt.send_attempts = 0
-        elif not rt.awaiting_confirm:
-            rt.awaiting_confirm = True
-            rt.send_attempts = 1
-        elif retry:
-            rt.send_attempts += 1
-        # else: a speed change while still waiting — the same wait carries on.
-        for entity_id in act.entities or [act.entity_id]:
+        want_on = setpoint > 0
+        # Start waiting for each entity to answer (FR-L5c), unless it is there
+        # already. This has to be settled BEFORE the calls go out: a local
+        # device can report back before this method returns.
+        waiting = frozenset(
+            entity_id
+            for entity_id in act.entities or [act.entity_id]
+            if not self._entity_answered(entity_id, want_on, now)
+        )
+        # An OFF is owed to every device the ON reached: one that was reachable
+        # when an ON went out, or that showed on. A device that was unreachable
+        # for the whole cycle never ran for Aeolus; if it comes on later,
+        # someone else switched it on.
+        waiting = waiting - never_on
+        # A retry goes only to the entities still owing an answer: re-commanding
+        # the rest of a group would undo whatever someone has done to them since.
+        targets = [
+            entity_id
+            for entity_id in act.entities or [act.entity_id]
+            if not retry or entity_id in rt.unconfirmed
+        ]
+        if not rt.unconfirmed:
+            rt.unconfirmed = waiting
+            rt.send_attempts = 1 if waiting else 0
+        else:
+            # A retry, or a speed change while still waiting: the same wait
+            # carries on, for the entities that have still not answered.
+            rt.unconfirmed = rt.unconfirmed & waiting
+            if not rt.unconfirmed:
+                rt.send_attempts = 0
+            elif retry:
+                rt.send_attempts += 1
+        rt.undelivered = frozenset(
+            entity_id for entity_id in rt.unconfirmed if self._unreachable(entity_id)
+        )
+        if want_on:
+            rt.reached = rt.reached | frozenset(
+                entity_id for entity_id in targets if not self._unreachable(entity_id)
+            )
+        for entity_id in targets:
             domain = entity_id.split(".", 1)[0]
             data: dict[str, int | str] = {"entity_id": entity_id}
             if domain == "cover":
@@ -785,13 +1094,32 @@ class AeolusEngine:
             return None
         return state.state in (STATE_ON, STATE_OPEN)
 
-    def _actuator_confirmed(self, act: Actuator, want_on: bool) -> bool:
-        """True once every entity of the actuator reports the wanted on/off state.
-        Only on/off is checked; a fan's speed is not (fans round to their steps)."""
-        return all(
-            self._entity_on(entity_id) is want_on
-            for entity_id in act.entities or [act.entity_id]
-        )
+    @staticmethod
+    def _answers(state: str, want_on: bool) -> bool:
+        """Does this state acknowledge a command to turn on (or off)? The settled
+        state does, and so does a cover travelling the commanded way: it has
+        heard the command, and whatever stops or reverses it afterwards is a
+        change like any other. Only on/off is checked; a fan's speed is not
+        (fans round a percentage to their own steps).
+        """
+        if state in (STATE_OPENING, STATE_CLOSING):
+            return (state == STATE_OPENING) is want_on
+        if state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return False
+        return (state in (STATE_ON, STATE_OPEN)) is want_on
+
+    def _unreachable(self, entity_id: str) -> bool:
+        """True when Home Assistant would drop a call to this entity."""
+        state = self.hass.states.get(entity_id)
+        return state is None or state.state == STATE_UNAVAILABLE
+
+    def _entity_answered(self, entity_id: str, want_on: bool, now: datetime) -> bool:
+        """Is the entity where the command wants it? An "off" counts only once
+        it can be believed (_off_is_trusted)."""
+        state = self.hass.states.get(entity_id)
+        if state is None or not self._answers(state.state, want_on):
+            return False
+        return want_on or self._off_is_trusted(entity_id, now)
 
     @staticmethod
     def _retry_delay(act: Actuator, attempts: int) -> timedelta:
@@ -808,7 +1136,8 @@ class AeolusEngine:
         """The device reached the commanded state: stop waiting, and say so if it
         took more than one send."""
         attempts = rt.send_attempts
-        rt.awaiting_confirm = False
+        rt.unconfirmed = frozenset()
+        rt.undelivered = frozenset()
         rt.send_attempts = 0
         if attempts > 1:
             _LOGGER.info(
@@ -825,6 +1154,27 @@ class AeolusEngine:
                 now=now,
             )
 
+    def _close_answered(
+        self, act: Actuator, rt: ActuatorRuntime, now: datetime
+    ) -> None:
+        """Drop from the wait every entity that has answered by now: one whose
+        answer came without a state event, or whose "off" has held long enough
+        to be believed. Sends nothing, so it runs whether or not Aeolus is
+        paused: a wait left open would be acted on when control resumes."""
+        answered = frozenset(
+            entity_id
+            for entity_id in rt.unconfirmed
+            if self._entity_answered(entity_id, rt.commanded_on, now)
+        )
+        if not answered:
+            return
+        rt.unconfirmed = rt.unconfirmed - answered
+        rt.undelivered = rt.undelivered & rt.unconfirmed
+        if rt.commanded_on:
+            rt.reached = rt.reached | answered
+        if not rt.unconfirmed:
+            self._confirm_command(act, rt, now)
+
     def _retry_unconfirmed(self, act_id: str, now: datetime) -> None:
         """Re-send a command the device has not acted on (FR-L5c).
 
@@ -835,21 +1185,29 @@ class AeolusEngine:
         act = self.actuators[act_id]
         rt = self._act_runtime[act_id]
         want_on = rt.commanded_on
-        if self._actuator_confirmed(act, want_on):
-            self._confirm_command(act, rt, now)
+        self._close_answered(act, rt, now)
+        if not rt.unconfirmed:
             return
         if rt.last_command_sent is None or self.actuator_is_overridden(act_id, now):
             return
-        if now - rt.last_command_sent < self._retry_delay(act, rt.send_attempts):
-            return
-        # Only an entity settled in the wrong state can be re-commanded usefully.
-        # Home Assistant drops calls to an unavailable entity, and a cover still
-        # travelling has not given its answer; both are picked up once they settle.
-        if not any(
-            self._entity_on(entity_id) is (not want_on)
-            for entity_id in act.entities or [act.entity_id]
-        ):
-            return
+        # An entity the command never reached, reachable now, is not kept
+        # waiting behind the back-off earned by another member of its group:
+        # nothing has been sent to it yet.
+        came_back = any(
+            not self._unreachable(entity_id) for entity_id in rt.undelivered
+        )
+        if not came_back:
+            if now - rt.last_command_sent < self._retry_delay(act, rt.send_attempts):
+                return
+            # Worth sending again only to an entity settled in the wrong state.
+            # Home Assistant drops calls to an unavailable entity, and a cover
+            # still travelling has not given its answer; both are picked up
+            # once they settle.
+            if not any(
+                self._entity_on(entity_id) is (not want_on)
+                for entity_id in rt.unconfirmed
+            ):
+                return
         word = "on" if want_on else "off"
         # Log and record BEFORE re-sending, so a device that answers at once has
         # its confirmation recorded after the retry, not before it.
@@ -902,8 +1260,16 @@ class AeolusEngine:
         self._evaluate(dt_util.utcnow())
 
     def _evaluate(self, now: datetime) -> None:
+        if not self._control_ready:
+            return  # not started yet: paused and Mode are still being restored
         self._promote_pending_overrides(now)
+        self._end_expired_overrides(now)
+        self._settle_found_off(now)
+        for act_id, rt in self._act_runtime.items():
+            if rt.unconfirmed:
+                self._close_answered(self.actuators[act_id], rt, now)
         controller.evaluate(self, now)
+        self._persist_runtime_if_changed()
 
     @callback
     def _promote_pending_overrides(self, now: datetime) -> None:
@@ -911,8 +1277,20 @@ class AeolusEngine:
         for act_id, rt in self._act_runtime.items():
             if rt.divergence_since is None:
                 continue
-            grace = self.actuators[act_id].override_grace
-            if grace > timedelta(0) and now - rt.divergence_since >= grace:
+            act = self.actuators[act_id]
+            grace = act.override_grace
+            # (A grace period since set to zero is simply over.)
+            if now - rt.divergence_since >= grace:
+                # Still diverged? The clock is cleared by a report, and a device
+                # can come back into line without one that Aeolus reads as such.
+                states = [
+                    self._entity_on(entity_id)
+                    for entity_id in act.entities or [act.entity_id]
+                ]
+                if not any(state is (not rt.commanded_on) for state in states):
+                    if all(state is rt.commanded_on for state in states):
+                        rt.divergence_since = None  # back in line: it was a flap
+                    continue  # else unreachable: decide when it reports again
                 rt.overridden_until = now + OVERRIDE_WINDOW
                 rt.divergence_since = None
                 _LOGGER.info(
@@ -928,6 +1306,165 @@ class AeolusEngine:
                     reason="manual change confirmed",
                     now=now,
                 )
+
+    def _reconcile_lost_on(self, act: Actuator, rt: ActuatorRuntime) -> bool:
+        """Square a command of ON with a device that is established to be off:
+        at the end of an override window, and for a device found off whose "off"
+        has held (_settle_found_off). Returns True if the actuator was reset.
+
+        Every entity off: accept it. Control restarts from what is true, and
+        the next evaluation turns the device on again, as a new run, only if a
+        Space still needs it. Some off, the rest on or not reporting: keep the
+        command and have it re-sent to the ones that are off, so they come back
+        — or all of them go off when the demand is gone. None off: nothing to do
+        yet; an entity that is not reporting is never taken to be off.
+
+        One-way on purpose: a device found ON under a command of OFF is not
+        adopted here, because that would make Aeolus the one to turn it off.
+        """
+        states = {
+            entity_id: self._entity_on(entity_id)
+            for entity_id in act.entities or [act.entity_id]
+        }
+        off = {entity_id for entity_id, state in states.items() if state is False}
+        if not off:
+            return False
+        if len(off) == len(states):
+            rt.commanded_setpoint = 0
+            rt.on_since = None
+            rt.unconfirmed = frozenset()
+            rt.undelivered = frozenset()
+            rt.send_attempts = 0
+            return True
+        silent = {entity_id for entity_id, state in states.items() if state is None}
+        rt.unconfirmed = frozenset(off | (rt.unconfirmed & silent))
+        rt.undelivered = rt.undelivered & rt.unconfirmed
+        rt.send_attempts = max(rt.send_attempts, 1)
+        return False
+
+    @callback
+    def _end_expired_overrides(self, now: datetime) -> None:
+        """Take an actuator back when its override window has run out (FR-L7).
+
+        A device Aeolus was running that someone switched off is accepted as off;
+        the controller then decides afresh, and turns it on again if a Space
+        still needs it. A device someone switched on is left as it is. A device
+        that is unreachable at this moment is judged when it next reports.
+        """
+        for act_id, rt in self._act_runtime.items():
+            if rt.overridden_until is None or now < rt.overridden_until:
+                continue
+            rt.overridden_until = None
+            act = self.actuators[act_id]
+            self._unreported.update(
+                entity_id
+                for entity_id in act.entities or [act.entity_id]
+                if self._entity_on(entity_id) is None
+            )
+            if rt.commanded_on:
+                self._reconcile_lost_on(act, rt)
+            _LOGGER.info(
+                "Aeolus: %s manual override ended — back under Aeolus control",
+                act.name,
+            )
+            self.record_action("override_ended", actuator=act, now=now)
+
+    # --- command-state persistence (FR-L5d) ------------------------------
+    def _runtime_store(self) -> Store[dict[str, Any]]:
+        if self._command_store is None:
+            self._command_store = Store(
+                self.hass, RUNTIME_STORE_VERSION, f"{DOMAIN}.{self.entry_id}.runtime"
+            )
+        return self._command_store
+
+    @callback
+    def _runtime_to_store(self) -> dict[str, Any]:
+        return {
+            "actuators": {
+                act_id: {
+                    **rt.to_store(),
+                    # Which devices this state is about: an actuator pointed at
+                    # other entities later must not inherit it.
+                    "entities": sorted(act.entities or [act.entity_id]),
+                }
+                for act_id, rt in self._act_runtime.items()
+                if (act := self.actuators.get(act_id)) is not None
+            }
+        }
+
+    async def async_load_runtime(self) -> None:
+        """Read back the command state saved before the last stop (call once,
+        before start). A record is used only if it can be trusted in full:
+        records for actuators that no longer exist, records that do not parse,
+        and records about entities the actuator no longer controls are skipped,
+        because an actuator that starts from defaults is always safe."""
+        data = await self._runtime_store().async_load()
+        saved = data.get("actuators") if isinstance(data, dict) else None
+        if not isinstance(saved, dict):
+            return
+        now = dt_util.utcnow()
+        for act_id, raw in saved.items():
+            act = self.actuators.get(act_id)
+            if act is None:
+                continue
+            rt = ActuatorRuntime.from_store(raw)
+            was = raw.get("entities") if isinstance(raw, dict) else None
+            if (
+                rt is None
+                or not isinstance(was, list)
+                or not all(isinstance(entity_id, str) for entity_id in was)
+            ):
+                _LOGGER.warning(
+                    "Aeolus: saved command state for %s is unreadable — "
+                    "starting it from off",
+                    act.name,
+                )
+                continue
+            entities = set(act.entities or [act.entity_id])
+            if not entities & set(was):
+                if rt.commanded_on:
+                    _LOGGER.warning(
+                        "Aeolus: %s now controls a different device. %s was on "
+                        "under Aeolus and is left as it is",
+                        act.name,
+                        ", ".join(was),
+                    )
+                continue
+            rt.unconfirmed = rt.unconfirmed & entities
+            rt.undelivered = rt.undelivered & rt.unconfirmed
+            rt.reached = rt.reached & entities
+            if not rt.unconfirmed:
+                rt.send_attempts = 0
+            # Times saved by a clock that was ahead must not pin an override
+            # open or hide a running device from the runtime cap.
+            rt.on_since = _not_after(rt.on_since, now)
+            rt.last_change = _not_after(rt.last_change, now)
+            rt.last_command_sent = _not_after(rt.last_command_sent, now)
+            rt.divergence_since = _not_after(rt.divergence_since, now)
+            rt.overridden_until = _not_after(rt.overridden_until, now + OVERRIDE_WINDOW)
+            self._restored_runtime[act_id] = rt
+
+    async def async_save_runtime(self) -> None:
+        """Write the command state now. Registered on entry unload, so a reload
+        hands the next engine exactly what this one knew; a full restart is
+        covered by the store's own flush of a pending delayed save."""
+        snapshot = self._runtime_to_store()
+        self._saved_runtime = snapshot
+        await self._runtime_store().async_save(snapshot)
+
+    @callback
+    def _persist_runtime_if_changed(self) -> None:
+        """Schedule a save when the command state differs from the last one
+        saved. Called after every evaluation and actuator report; compares
+        rather than tracks each write site, so nothing can be missed and an
+        unchanged state never touches the disk."""
+        snapshot = self._runtime_to_store()
+        if snapshot == self._saved_runtime:
+            return
+        self._saved_runtime = snapshot
+        self._runtime_store().async_delay_save(
+            self._runtime_to_store, RUNTIME_STORE_SAVE_DELAY_SEC
+        )
 
     # --- availability (entity-unavailable / log-when-unavailable) --------
     def space_available(self, space_id: str) -> bool:
@@ -1067,12 +1604,19 @@ class AeolusEngine:
                     ids.update(tier.setpoints)
         return ids
 
-    def space_active_actuator_names(self, space_id: str) -> list[str]:
-        """Names of this space's actuators Aeolus currently has commanded on (FR-E2)."""
+    def space_active_actuator_names(
+        self, space_id: str, now: datetime | None = None
+    ) -> list[str]:
+        """Names of this space's actuators Aeolus is currently running (FR-E2):
+        commanded on, and not handed over to a manual override — an actuator
+        someone switched off is not running, whatever Aeolus last asked for."""
+        now = now or dt_util.utcnow()
         names = [
             self.actuators[aid].name
             for aid in self._space_actuator_ids(space_id)
-            if (art := self._act_runtime.get(aid)) is not None and art.commanded_on
+            if (art := self._act_runtime.get(aid)) is not None
+            and art.commanded_on
+            and not self.actuator_is_overridden(aid, now)
         ]
         return sorted(names)
 
@@ -1156,6 +1700,11 @@ class AeolusEngine:
         space = self.spaces.get(space_id)
         if srt is None or space is None:
             return "Not configured"
+        if held := self._held_since_start(space_id, now):
+            return (
+                "Waiting for the first reading since start — keeping "
+                f"{', '.join(held)} running"
+            )
         if not self.space_available(space_id):
             return "Sensor unavailable — mitigation suspended"
         if self._all_stale(srt, now):
@@ -1177,7 +1726,7 @@ class AeolusEngine:
                 f"{METRIC_LABEL[m.kind]} tier {mrt.active_tier + 1}"
                 for m, mrt in driving
             ]
-            acts = self.space_active_actuator_names(space_id)
+            acts = self.space_active_actuator_names(space_id, now)
             if acts:
                 return f"Mitigating {', '.join(parts)} → {', '.join(acts)}"
             cause = self._blocking_cause(space_id, now)
@@ -1203,6 +1752,37 @@ class AeolusEngine:
                     "readings may be outdated"
                 )
         return "OK — all metrics within range"
+
+    def _held_since_start(self, space_id: str, now: datetime) -> list[str]:
+        """Names of the actuators kept running for this Space while it waits for
+        its first reading after a start (mirrors controller._hold_running)."""
+        srt = self._runtime.get(space_id)
+        space = self.spaces.get(space_id)
+        if (
+            srt is None
+            or space is None
+            or self.paused
+            or space.mode is not SpaceMode.MANAGE
+            or not self.awaiting_first_readings(now)
+        ):
+            return []
+        held: set[str] = set()
+        for metric, mrt in zip(space.metrics, srt.metrics, strict=False):
+            if not mrt.manage or mrt.member_seen:
+                continue
+            for tier in metric.tiers:
+                for act_id in tier.setpoints:
+                    act = self.actuators.get(act_id)
+                    art = self._act_runtime.get(act_id)
+                    if (
+                        act is not None
+                        and art is not None
+                        and art.commanded_on
+                        and self.running_since_before_start(art)
+                        and not self.actuator_is_overridden(act_id, now)
+                    ):
+                        held.add(act.name)
+        return sorted(held)
 
     def _blocking_cause(self, space_id: str, now: datetime) -> str | None:
         """Why eligible actuators for an elevated metric aren't running (FR-U2)."""

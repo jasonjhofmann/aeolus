@@ -13,20 +13,52 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the engine believing the device had moved. A lost ON meant no ventilation
   until the runtime cap cycled the actuator, and a lost OFF left the device
   running with nothing left to stop it. Aeolus now waits for the device to
-  report the commanded on or off state and re-sends until it does: after
-  1 minute (or the actuator's manual-override confirmation delay, when that is
-  longer), then 2, 4, and 8 minutes, then every 15. It does not re-send while
-  paused, during a manual override, or while the entity is unavailable. The
-  first retry, a command still unanswered after 4 attempts, and a confirmation
-  that took more than one send appear in the Logbook and the action history
-  as `command_retry`, `command_stalled` and `command_confirmed`. Diagnostics
-  show `awaiting_confirm` and `send_attempts` for each actuator. Only on and
+  report the commanded on or off state and re-sends until it does: after 1
+  minute (or the actuator's manual-override confirmation delay, when that is
+  longer), then 2, 4, and 8 minutes, then every 15. It does not re-send
+  while paused, during a manual override, or while the entity is
+  unavailable. A command sent while the device was unreachable was never
+  delivered, so it is sent again within a minute of the device becoming
+  reachable, without waiting out the retry delay. An "off" reported straight
+  after a state Aeolus could not read (no state, unknown, unavailable) is
+  not taken as the answer to an OFF until it has held for 5 minutes, or the
+  actuator's manual-override confirmation delay when that is longer, and
+  never while Home Assistant is still starting: a device back from a
+  dropout, or a wrapper entity whose device has not loaded yet, often shows
+  "off" first. Further dropouts in that time do not restart the count, so a
+  device that blips every few minutes is still believed. A lost OFF is
+  re-sent even while the minimum-off time holds back the next ON, so the OFF
+  sent at the runtime cap is retried for those 10 minutes. Confirmation is
+  kept per entity: in a group, one unreachable member does not hold up the
+  others, and a retry goes only to the members that have not answered. A
+  cover that starts moving the commanded way has answered. An OFF is owed to
+  every device the ON reached during the run, even if a later re-send to it
+  went unanswered; a device that was unreachable for the whole run is left
+  alone when it returns. A wait that has been answered is closed while
+  Aeolus is paused too, since that sends nothing. Three limits remain. If a
+  device ignores the runtime cap's OFF for longer than the minimum-off time
+  while a space still needs it, Aeolus starts a new run and the cap counts
+  from there. A cover that reverses while closing is read as a manual
+  change, not closed again. And while an "off" is still being verified, a
+  device that comes on is taken to have been running all along, so a fan
+  switched on by hand in those 5 minutes is treated as Aeolus's own and
+  stopped if no space needs it.
+  The first retry, a command still unanswered after 4 attempts, and a
+  confirmation that took more than one send appear in the Logbook and the
+  action history as `command_retry`, `command_stalled` and
+  `command_confirmed`. Diagnostics show `awaiting_confirm`,
+  `unconfirmed_entities` and `send_attempts` for each actuator. Only on and
   off are confirmed, not fan speed.
 - An unanswered command is no longer reported as a manual override. A device
   that dropped offline and came back in its old state, or that updated an
   attribute before it changed state, was read as someone having changed it,
   and Aeolus yielded control for 30 minutes. A manual override now requires
-  the device to have reached the commanded state first.
+  the device to have answered the command first.
+- Only a change of on/off state counts as a manual change. Every state report
+  from a device that was not where Aeolus had put it was logged as a new
+  manual override, including reports that changed nothing but an attribute.
+  A fan someone had switched on produced one override record per report, and
+  each one restarted the 30-minute window.
 - The outdoor-air veto is reported for the spaces it applies to. The veto has
   always been decided per space, since each space has its own threshold, but
   the log line, the `veto_engaged` and `veto_cleared` records and diagnostics
@@ -35,6 +67,60 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   Each record now names the affected spaces, each space engages and clears on
   its own, and diagnostics add `outdoor_air_vetoed_spaces`. Which actuators
   run is unchanged.
+- Aeolus takes an actuator back when a manual override ends. If you switched
+  off a fan Aeolus was running, nothing happened when the 30 minutes were up:
+  Aeolus still believed the fan was on, so it sent nothing, and the Status
+  reason kept saying it was mitigating. The fan only returned after the
+  runtime cap had cycled it, about two hours after it was first started. Now
+  the end of the window is acted on. A fan that was switched off is turned on
+  again if the space still needs it, with the runtime cap counting from that
+  restart, and is left off if not. A fan you switched on is left on for as
+  long as no space needs it. If a space later needs that fan, Aeolus takes it
+  over and runs it like any other, which includes switching it off when the
+  air is clean again; that part is unchanged. A device that is unreachable
+  when the window ends is judged on its next report instead of being taken
+  for off. The end of the window is recorded as `override_ended`.
+- Aeolus no longer forgets what it started. Command state lived only in
+  memory, so a restart, or the reload that follows any space or actuator
+  edit, wiped it. A running fan was then never turned off once the control
+  latch was lost, the runtime cap started again from zero, an unanswered off
+  command was dropped, and a manual override was forgotten and undone at
+  once. The state is now saved (to `.storage`, written only when it changes)
+  and read back before the engine starts. After a restart a fan Aeolus had
+  running is left as it is, with nothing sent to it, until a sensor of a
+  space that uses it has reported again, for at most the 30-minute
+  stale-sensor timeout, instead of being judged on no data. The runtime cap,
+  the per-metric switches and the outdoor-air veto still apply in that time.
+  A device Aeolus had on that reports off at startup is not read as a manual
+  change, and is not believed at once either, because a wrapper entity such
+  as a template fan or a group reports off until the device behind it has
+  loaded. If it comes on within 5 minutes, or the manual-override
+  confirmation delay when that is longer, counted from the end of Home
+  Assistant's own startup, it was running all along and nothing is sent. If
+  it is still off after that, Aeolus accepts that it is off and starts it
+  again, as a new run, only if a space needs it. A device that had not yet
+  answered an ON when Aeolus was reloaded is still owed that answer
+  afterwards, so its late "on" is not read as a manual change. State saved
+  for an actuator that has since been pointed at a different entity is not
+  applied to that entity; the device it used to point at is left as it is,
+  with a warning in the log.
+- The Management switch and a space's Mode are honored from the first
+  decision after a restart or reload. The engine used to decide once before
+  those settings had been restored. With Management off, or a space in
+  Monitor or Off, and a reading over its threshold, the reload that follows
+  a configuration edit turned the fan on, and a restart could, depending on
+  the order integrations loaded in.
+
+### Changed
+- A second manual change during a manual override restarts the 30 minutes,
+  so the window always runs from the last time someone touched the device.
+- A device that is already on when Aeolus starts is no longer logged as a
+  manual override on its first report.
+- While a manual override is in effect, the Status reason says so and the
+  `active_actuators` attribute no longer lists the overridden actuator. Both
+  used to report an actuator someone had switched off as running.
+- While a space waits for its first reading after a restart, the Status
+  reason says so and names the actuators being kept running.
 
 ## [0.7.6] - 2026-10-20
 
