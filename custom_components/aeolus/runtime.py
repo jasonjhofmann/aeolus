@@ -93,7 +93,9 @@ class AeolusAction:
     """
 
     ts: datetime
-    action: str  # actuator_on | actuator_off | override | veto_engaged | …
+    # actuator_on | actuator_off | override | veto_engaged | veto_cleared |
+    # runtime_capped | command_retry | command_stalled | command_confirmed
+    action: str
     message: str
     actuator_id: str | None = None
     actuator_name: str | None = None
@@ -150,7 +152,15 @@ class ActuatorRuntime:
     divergence_since: datetime | None = (
         None  # state≠command since (override confirmation, FR-L7b)
     )
-    aq_vetoed: bool = False  # last-seen outdoor-AQ veto state (for transition logging)
+    # Command confirmation (FR-L5c): set when a command goes out and cleared once
+    # every entity reports the commanded on/off state. While set, a differing
+    # state means the command has not taken effect — it is re-sent, and it is not
+    # a manual override. `send_attempts` counts the sends still unanswered.
+    awaiting_confirm: bool = False
+    send_attempts: int = 0
+    # Spaces (by id) the outdoor-AQ veto applied to at the last evaluation, for
+    # transition logging. Per Space: each has its own threshold (FR-G3).
+    aq_vetoed_spaces: frozenset[str] = frozenset()
 
     @property
     def commanded_on(self) -> bool:

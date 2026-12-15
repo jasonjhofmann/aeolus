@@ -4,6 +4,38 @@ All notable changes to the Aeolus integration are documented here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- A command the device never acted on is now re-sent. Aeolus sent each on or
+  off command once and assumed it had worked: a service call that raised, a
+  call the device ignored, or one sent while the device was unreachable left
+  the engine believing the device had moved. A lost ON meant no ventilation
+  until the runtime cap cycled the actuator, and a lost OFF left the device
+  running with nothing left to stop it. Aeolus now waits for the device to
+  report the commanded on or off state and re-sends until it does: after
+  1 minute (or the actuator's manual-override confirmation delay, when that is
+  longer), then 2, 4, and 8 minutes, then every 15. It does not re-send while
+  paused, during a manual override, or while the entity is unavailable. The
+  first retry, a command still unanswered after 4 attempts, and a confirmation
+  that took more than one send appear in the Logbook and the action history
+  as `command_retry`, `command_stalled` and `command_confirmed`. Diagnostics
+  show `awaiting_confirm` and `send_attempts` for each actuator. Only on and
+  off are confirmed, not fan speed.
+- An unanswered command is no longer reported as a manual override. A device
+  that dropped offline and came back in its old state, or that updated an
+  attribute before it changed state, was read as someone having changed it,
+  and Aeolus yielded control for 30 minutes. A manual override now requires
+  the device to have reached the commanded state first.
+- The outdoor-air veto is reported for the spaces it applies to. The veto has
+  always been decided per space, since each space has its own threshold, but
+  the log line, the `veto_engaged` and `veto_cleared` records and diagnostics
+  worked per actuator: they listed every space the actuator serves, and
+  skipped a space that reaches the actuator only through one of its tiers.
+  Each record now names the affected spaces, each space engages and clears on
+  its own, and diagnostics add `outdoor_air_vetoed_spaces`. Which actuators
+  run is unchanged.
+
 ## [0.7.6] - 2026-10-20
 
 ### Fixed

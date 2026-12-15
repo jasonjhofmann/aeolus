@@ -67,6 +67,10 @@ async def test_rearm_resends_on_while_wanted(hass: HomeAssistant) -> None:
     engine.command_actuator(aid, True, t0)  # initial ON
     await hass.async_block_till_done()
     assert len(calls) == 1
+    # The switch reports on and keeps reporting it — the re-arm case. (A switch
+    # that never reported on would be an unconfirmed command, FR-L5c.)
+    hass.states.async_set(ACTUATOR, "on")
+    await hass.async_block_till_done()
 
     engine.command_actuator(
         aid, True, t0 + timedelta(minutes=5)
@@ -87,6 +91,9 @@ async def test_no_rearm_without_interval(hass: HomeAssistant) -> None:
     engine, aid = await _engine_with_rearm(hass, 0)  # disabled
     t0 = dt_util.utcnow()
     engine.command_actuator(aid, True, t0)
+    await hass.async_block_till_done()
+    hass.states.async_set(ACTUATOR, "on")  # the device answered
+    await hass.async_block_till_done()
     engine.command_actuator(aid, True, t0 + timedelta(minutes=30))
     await hass.async_block_till_done()
     assert len(calls) == 1  # idempotent, never re-sent

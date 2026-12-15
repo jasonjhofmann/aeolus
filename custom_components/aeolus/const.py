@@ -96,11 +96,24 @@ C_OUT_GAP_EPSILON_PPM: Final = 5.0
 # falling faster than this (ppm/min) — i.e. its direct actuators aren't winning.
 CONVERGENCE_SLOPE_PPM_PER_MIN: Final = 1.0
 
+# --- Command confirmation (FR-L5c) ------------------------------------------
+# A command counts as confirmed once the device reports the commanded on/off
+# state. Until then it is re-sent: first after COMMAND_RETRY_BASE_SEC (or the
+# actuator's override confirmation window, if that is longer), doubling each
+# time up to COMMAND_RETRY_MAX_SEC, and then at that pace for as long as the
+# device stays in the wrong state. Once COMMAND_STALLED_ATTEMPTS sends have gone
+# unanswered (15 min in, with these values) the failure is no longer transient
+# and is recorded once as stalled.
+COMMAND_RETRY_BASE_SEC: Final = 60
+COMMAND_RETRY_MAX_SEC: Final = 900
+COMMAND_STALLED_ATTEMPTS: Final = 4
+
 # --- Action history (FR-U2 explainability extension) ------------------------
 # Aeolus fires this HA event on each operator-relevant decision (actuator on/off,
-# manual-override yield, outdoor-AQ veto, runtime cap) so the recorder/logbook
-# and downstream consumers get a durable what/when/why record. It also keeps a
-# bounded in-memory ring of the same records, surfaced in diagnostics.
+# manual-override yield, outdoor-AQ veto, runtime cap, an unanswered command) so
+# the recorder/logbook and downstream consumers get a durable what/when/why
+# record. It also keeps a bounded in-memory ring of the same records, surfaced
+# in diagnostics.
 EVENT_AEOLUS_ACTION: Final = "aeolus_action"
 ACTION_LOG_MAXLEN: Final = 256
 # The ring is persisted to .storage so it survives restarts (the in-memory deque

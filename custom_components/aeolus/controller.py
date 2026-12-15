@@ -73,25 +73,34 @@ def evaluate(engine: AeolusEngine, now: datetime) -> None:
     for act_id, act in engine.actuators.items():
         art = engine.actuator_runtime(act_id)
         # Log outdoor-AQ veto engage/clear once per transition — the key
-        # "why didn't it ventilate" signal, otherwise silent.
+        # "why didn't it ventilate" signal, otherwise silent. The veto is decided
+        # per Space (each has its own threshold), so each transition names the
+        # Spaces it is about, not every Space the actuator serves.
         if art is not None:
-            vetoed = any(
-                inf.space_id in engine.spaces
-                and outdoor_air_vetoed(engine.hass, act, engine.spaces[inf.space_id])
-                for inf in act.influences
-            )
-            if vetoed != art.aq_vetoed:
-                art.aq_vetoed = vetoed
-                if vetoed:
+            vetoed = frozenset(engine.actuator_vetoed_space_ids(act))
+            if vetoed != art.aq_vetoed_spaces:
+                engaged = engine.space_names(vetoed - art.aq_vetoed_spaces)
+                cleared = engine.space_names(art.aq_vetoed_spaces - vetoed)
+                art.aq_vetoed_spaces = vetoed
+                if engaged:
                     _LOGGER.warning(
-                        "Aeolus: %s outdoor-AQ veto engaged — outdoor PM over "
-                        "threshold; ventilation via this pathway suspended",
+                        "Aeolus: %s outdoor-AQ veto engaged for %s — outdoor PM "
+                        "over threshold; ventilation via this pathway suspended",
                         act.name,
+                        ", ".join(engaged),
                     )
-                    engine.record_action("veto_engaged", actuator=act, now=now)
-                else:
-                    _LOGGER.info("Aeolus: %s outdoor-AQ veto cleared", act.name)
-                    engine.record_action("veto_cleared", actuator=act, now=now)
+                    engine.record_action(
+                        "veto_engaged", actuator=act, now=now, spaces=engaged
+                    )
+                if cleared:
+                    _LOGGER.info(
+                        "Aeolus: %s outdoor-AQ veto cleared for %s",
+                        act.name,
+                        ", ".join(cleared),
+                    )
+                    engine.record_action(
+                        "veto_cleared", actuator=act, now=now, spaces=cleared
+                    )
         if engine.actuator_is_overridden(act_id, now):
             continue  # yield to the human/automation (FR-L7)
         setpoint = desired[act_id]

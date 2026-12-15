@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -48,6 +48,9 @@ from .const import (
     ACTION_LOG_MAXLEN,
     ACTION_STORE_SAVE_DELAY_SEC,
     ACTION_STORE_VERSION,
+    COMMAND_RETRY_BASE_SEC,
+    COMMAND_RETRY_MAX_SEC,
+    COMMAND_STALLED_ATTEMPTS,
     CONVERGENCE_SLOPE_PPM_PER_MIN,
     DEFAULT_C_OUT_PPM,
     DEFAULT_CONTROL_TICK_SEC,
@@ -90,6 +93,11 @@ _LOGGER = logging.getLogger(__name__)
 
 # How long to yield control after a detected manual override (FR-L7).
 OVERRIDE_WINDOW = timedelta(minutes=30)
+
+# States that say nothing about whether an actuator is on: unknown/unavailable,
+# and a cover's opening/closing, which it passes through while carrying out
+# Aeolus's own command.
+_UNSETTLED_STATES = (STATE_UNKNOWN, STATE_UNAVAILABLE, STATE_OPENING, STATE_CLOSING)
 
 
 def signal_space_update(entry_id: str, space_id: str) -> str:
@@ -412,16 +420,19 @@ class AeolusEngine:
         # Ignore non-terminal states: UNKNOWN/UNAVAILABLE, and a cover's transient
         # OPENING/CLOSING — which occur DURING Aeolus's own open/close command and
         # would otherwise read as "off" and self-trigger a false manual override.
-        if new_state.state in (
-            STATE_UNKNOWN,
-            STATE_UNAVAILABLE,
-            STATE_OPENING,
-            STATE_CLOSING,
-        ):
+        if new_state.state in _UNSETTLED_STATES:
             return
         actual_on = new_state.state in (STATE_ON, STATE_OPEN)
         act = self.actuators[act_id]
         now = dt_util.utcnow()
+        if rt.awaiting_confirm:
+            # Aeolus's own command is still unanswered (FR-L5c). Reaching the
+            # commanded state confirms it. Any other report means the command has
+            # not taken effect yet, which is not a manual override: the device was
+            # never where Aeolus put it. command_actuator re-sends it.
+            if self._actuator_confirmed(act, rt.commanded_on):
+                self._confirm_command(act, rt, now)
+            return
         # If reality diverges from what Aeolus commanded, a human/automation did it
         # → yield control for a window (FR-L7). With an override grace (FR-L7b), the
         # divergence must PERSIST that long before it counts — so a cloud actuator's
@@ -512,11 +523,42 @@ class AeolusEngine:
                     )
         return None
 
+    def space_names(self, space_ids: Iterable[str]) -> list[str]:
+        """Names of the given Spaces, in configuration order."""
+        wanted = set(space_ids)
+        return [s.name for sid, s in self.spaces.items() if sid in wanted]
+
+    def actuator_vetoed_space_ids(self, act: Actuator) -> list[str]:
+        """Spaces this actuator's outdoor-air pathway is vetoed for right now
+        (FR-G3), in configuration order.
+
+        Per Space, because each Space has its own threshold: one fan can be
+        blocked for a strict Space and free for a lenient one. Covers every
+        Space that can call on the actuator — the ones it serves, and any whose
+        tier names it — since those are the pairings the controller gates.
+        """
+        served = {inf.space_id for inf in act.influences}
+        return [
+            space_id
+            for space_id, space in self.spaces.items()
+            if (
+                space_id in served
+                or act.subentry_id in self._space_actuator_ids(space_id)
+            )
+            and outdoor_air_vetoed(self.hass, act, space)
+        ]
+
     @staticmethod
     def _action_message(
-        action: str, name: str | None, setpoint: int | None, reason: str | None
+        action: str,
+        name: str | None,
+        setpoint: int | None,
+        reason: str | None,
+        spaces: list[str] | None = None,
     ) -> str:
         who = name or "Aeolus"
+        where = f" for {', '.join(spaces)}" if spaces else ""
+        onoff = "on" if setpoint else "off"
         if action == "actuator_on":
             speed = f" ({setpoint}%)" if setpoint and 0 < setpoint < 100 else ""
             return f"{who} on{speed}{f' — {reason}' if reason else ''}"
@@ -525,11 +567,20 @@ class AeolusEngine:
         if action == "override":
             return f"{who} — manual override, yielding control"
         if action == "veto_engaged":
-            return f"{who} — outdoor-air veto engaged (outdoor PM high)"
+            return f"{who} — outdoor-air veto engaged{where} (outdoor PM high)"
         if action == "veto_cleared":
-            return f"{who} — outdoor-air veto cleared"
+            return f"{who} — outdoor-air veto cleared{where}"
         if action == "runtime_capped":
             return f"{who} — max runtime reached, forced off"
+        if action == "command_retry":
+            return f"{who} — did not turn {onoff}, command re-sent"
+        if action == "command_stalled":
+            every = COMMAND_RETRY_MAX_SEC // 60
+            return (
+                f"{who} — still not {onoff} after {reason}, retrying every {every} min"
+            )
+        if action == "command_confirmed":
+            return f"{who} — turned {onoff} after {reason}"
         return f"{who} — {action}"
 
     def record_action(
@@ -540,16 +591,23 @@ class AeolusEngine:
         setpoint: int | None = None,
         reason: str | None = None,
         now: datetime | None = None,
+        spaces: list[str] | None = None,
     ) -> None:
         """Append a decision to the ring and fire the ``aeolus_action`` event (FR-U2).
 
         Durable (the event lands in the recorder/logbook) + convenient (the ring
         is surfaced in diagnostics). Never raises into the control loop.
+
+        ``spaces`` names the Spaces the decision is about and is put in the
+        message. Without it the record lists every Space the actuator serves.
         """
         now = now or dt_util.utcnow()
         name = actuator.name if actuator is not None else None
-        spaces = self._actuator_space_names(actuator) if actuator is not None else []
-        message = self._action_message(action, name, setpoint, reason)
+        message = self._action_message(action, name, setpoint, reason, spaces)
+        if spaces is None:
+            spaces = (
+                self._actuator_space_names(actuator) if actuator is not None else []
+            )
         self._actions.append(
             AeolusAction(
                 ts=now,
@@ -584,15 +642,19 @@ class AeolusEngine:
         on the on↔off boundary (FR-L5). `level` may be a bool for on/off callers
         (True → the fan's on-speed or full on; False → off).
 
-        Idempotent, except: an actuator with `rearm_interval` re-sends its current
-        setpoint periodically while on (FR-L5b) — defeats a load that auto-offs
-        internally while its switch keeps reporting `on` (the Primary-Bath fan).
+        Idempotent, with two exceptions. A command the device has not acted on is
+        re-sent until the device reports the commanded on/off state (FR-L5c). And
+        an actuator with `rearm_interval` re-sends its current setpoint periodically
+        while on (FR-L5b) — defeats a load that auto-offs internally while its
+        switch keeps reporting `on` (the Primary-Bath fan).
         """
         act = self.actuators[act_id]
         rt = self._act_runtime[act_id]
         setpoint = self._resolve_setpoint(act, level)
         if setpoint == rt.commanded_setpoint:
-            if (
+            if rt.awaiting_confirm:
+                self._retry_unconfirmed(act_id, now)
+            elif (
                 setpoint > 0
                 and act.rearm_interval is not None
                 and not self.actuator_is_overridden(act_id, now)
@@ -625,6 +687,9 @@ class AeolusEngine:
         if crossing_on or crossing_off:  # speed changes don't reset the cycle clock
             rt.last_change = now
             rt.on_since = now if setpoint > 0 else None
+            # A new on/off command starts its own wait for confirmation (FR-L5c).
+            rt.awaiting_confirm = False
+            rt.send_attempts = 0
             # The on/off transition is the operator-relevant event (we drive real
             # hardware); speed-only changes and rearm re-sends stay at DEBUG.
             _LOGGER.info(
@@ -656,10 +721,25 @@ class AeolusEngine:
             return 100
         return max(0, min(100, int(level)))
 
-    def _send_command(self, act: Actuator, setpoint: int, now: datetime) -> None:
+    def _send_command(
+        self, act: Actuator, setpoint: int, now: datetime, *, retry: bool = False
+    ) -> None:
         """Drive every entity of the actuator to `setpoint` and stamp the send time
         (FR-P7 variable drive, FR-P8 multi-entity group)."""
-        self._act_runtime[act.subentry_id].last_command_sent = now
+        rt = self._act_runtime[act.subentry_id]
+        rt.last_command_sent = now
+        # Start waiting for the device to report the commanded state (FR-L5c),
+        # unless it is there already. This has to be settled BEFORE the calls go
+        # out: a local device can report back before this method returns.
+        if self._actuator_confirmed(act, setpoint > 0):
+            rt.awaiting_confirm = False
+            rt.send_attempts = 0
+        elif not rt.awaiting_confirm:
+            rt.awaiting_confirm = True
+            rt.send_attempts = 1
+        elif retry:
+            rt.send_attempts += 1
+        # else: a speed change while still waiting — the same wait carries on.
         for entity_id in act.entities or [act.entity_id]:
             domain = entity_id.split(".", 1)[0]
             data: dict[str, int | str] = {"entity_id": entity_id}
@@ -681,8 +761,10 @@ class AeolusEngine:
     async def _async_call_service(
         self, domain: str, service: str, data: dict[str, int | str]
     ) -> None:
-        """Fire one actuator service call, logging (not swallowing) any failure —
-        otherwise a failed command leaves the engine believing the device moved."""
+        """Fire one actuator service call, logging any failure. Recovery does not
+        depend on the exception: a failed call and one the device silently ignores
+        both leave the command unconfirmed, and command_actuator re-sends it
+        (FR-L5c)."""
         try:
             await self.hass.services.async_call(domain, service, data, blocking=True)
         except Exception as err:  # never let a failed command crash the control loop
@@ -693,6 +775,115 @@ class AeolusEngine:
                 data.get("entity_id"),
                 err,
             )
+
+    # --- command confirmation (FR-L5c) -----------------------------------
+    def _entity_on(self, entity_id: str) -> bool | None:
+        """The entity's settled on/off state, or None while it has none: missing,
+        unknown/unavailable, or a cover still travelling."""
+        state = self.hass.states.get(entity_id)
+        if state is None or state.state in _UNSETTLED_STATES:
+            return None
+        return state.state in (STATE_ON, STATE_OPEN)
+
+    def _actuator_confirmed(self, act: Actuator, want_on: bool) -> bool:
+        """True once every entity of the actuator reports the wanted on/off state.
+        Only on/off is checked; a fan's speed is not (fans round to their steps)."""
+        return all(
+            self._entity_on(entity_id) is want_on
+            for entity_id in act.entities or [act.entity_id]
+        )
+
+    @staticmethod
+    def _retry_delay(act: Actuator, attempts: int) -> timedelta:
+        """How long to wait for confirmation after `attempts` sends: doubling from
+        the base to the cap, and never shorter than the actuator's own override
+        confirmation window — a device known to report late gets that long."""
+        doublings = min(max(attempts - 1, 0), 16)  # bounded: no overflow, ever
+        seconds = min(COMMAND_RETRY_BASE_SEC * 2**doublings, COMMAND_RETRY_MAX_SEC)
+        return max(timedelta(seconds=seconds), act.override_grace)
+
+    def _confirm_command(
+        self, act: Actuator, rt: ActuatorRuntime, now: datetime
+    ) -> None:
+        """The device reached the commanded state: stop waiting, and say so if it
+        took more than one send."""
+        attempts = rt.send_attempts
+        rt.awaiting_confirm = False
+        rt.send_attempts = 0
+        if attempts > 1:
+            _LOGGER.info(
+                "Aeolus: %s turned %s after %d attempts",
+                act.name,
+                "on" if rt.commanded_on else "off",
+                attempts,
+            )
+            self.record_action(
+                "command_confirmed",
+                actuator=act,
+                setpoint=rt.commanded_setpoint,
+                reason=f"{attempts} attempts",
+                now=now,
+            )
+
+    def _retry_unconfirmed(self, act_id: str, now: datetime) -> None:
+        """Re-send a command the device has not acted on (FR-L5c).
+
+        Covers a call that raised, one the device ignored, and one sent while it
+        was unreachable, in both directions: a failed ON would leave the space
+        unventilated and a failed OFF would leave the device running.
+        """
+        act = self.actuators[act_id]
+        rt = self._act_runtime[act_id]
+        want_on = rt.commanded_on
+        if self._actuator_confirmed(act, want_on):
+            self._confirm_command(act, rt, now)
+            return
+        if rt.last_command_sent is None or self.actuator_is_overridden(act_id, now):
+            return
+        if now - rt.last_command_sent < self._retry_delay(act, rt.send_attempts):
+            return
+        # Only an entity settled in the wrong state can be re-commanded usefully.
+        # Home Assistant drops calls to an unavailable entity, and a cover still
+        # travelling has not given its answer; both are picked up once they settle.
+        if not any(
+            self._entity_on(entity_id) is (not want_on)
+            for entity_id in act.entities or [act.entity_id]
+        ):
+            return
+        word = "on" if want_on else "off"
+        # Log and record BEFORE re-sending, so a device that answers at once has
+        # its confirmation recorded after the retry, not before it.
+        if rt.send_attempts == 1:
+            _LOGGER.warning(
+                "Aeolus: %s did not turn %s — re-sending the command", act.name, word
+            )
+            self.record_action(
+                "command_retry", actuator=act, setpoint=rt.commanded_setpoint, now=now
+            )
+        elif rt.send_attempts == COMMAND_STALLED_ATTEMPTS:
+            _LOGGER.warning(
+                "Aeolus: %s is still not %s after %d attempts — "
+                "retrying every %d min until it responds",
+                act.name,
+                word,
+                rt.send_attempts,
+                COMMAND_RETRY_MAX_SEC // 60,
+            )
+            self.record_action(
+                "command_stalled",
+                actuator=act,
+                setpoint=rt.commanded_setpoint,
+                reason=f"{rt.send_attempts} attempts",
+                now=now,
+            )
+        else:
+            _LOGGER.debug(
+                "Aeolus: re-sending %s to %s (attempt %d)",
+                word,
+                act.name,
+                rt.send_attempts + 1,
+            )
+        self._send_command(act, rt.commanded_setpoint, now, retry=True)
 
     # --- control tick ----------------------------------------------------
     @callback

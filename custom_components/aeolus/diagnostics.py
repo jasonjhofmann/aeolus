@@ -19,7 +19,7 @@ from homeassistant.util import dt as dt_util
 from .engine import OVERRIDE_WINDOW
 from .models import AeolusConfigEntry
 from .runtime import ActuatorRuntime
-from .safety import is_stale, max_runtime_exceeded, outdoor_air_vetoed
+from .safety import is_stale, max_runtime_exceeded
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -39,6 +39,10 @@ def _actuator_runtime(rt: ActuatorRuntime | None) -> dict[str, Any]:
         "on_since": _dt(rt.on_since),
         "last_change": _dt(rt.last_change),
         "last_command_sent": _dt(rt.last_command_sent),
+        # Command confirmation (FR-L5c): still waiting for the device to report
+        # the commanded state, and how many sends have gone unanswered.
+        "awaiting_confirm": rt.awaiting_confirm,
+        "send_attempts": rt.send_attempts,
         "overridden_until": _dt(rt.overridden_until),
         "divergence_since": _dt(rt.divergence_since),
     }
@@ -110,11 +114,10 @@ async def async_get_config_entry_diagnostics(
             "override_grace_sec": _td(act.override_grace),
             "is_overridden": engine.actuator_is_overridden(aid, now),
             # Blocking causes, evaluated now — answers "why isn't it running?".
-            "outdoor_air_vetoed": any(
-                inf.space_id in engine.spaces
-                and outdoor_air_vetoed(hass, act, engine.spaces[inf.space_id])
-                for inf in act.influences
-            ),
+            # The veto is per Space: the flag says it applies somewhere, the list
+            # says where.
+            "outdoor_air_vetoed": bool(vetoed := engine.actuator_vetoed_space_ids(act)),
+            "outdoor_air_vetoed_spaces": engine.space_names(vetoed),
             "max_runtime_exceeded": (
                 max_runtime_exceeded(rt, act, now)
                 if (rt := engine.actuator_runtime(aid)) is not None

@@ -41,6 +41,7 @@ A template automation can turn on a fan when CO₂ passes 1000 ppm. Aeolus handl
 - Every space reports a time-aware smoothed value, a signed slope per minute, the effective air-change rate, and a time-to-target estimate.
 - Safety vetoes cover outdoor air quality (filter-aware, per intake pathway), stale sensors, and per-actuator runtime caps.
 - A manual change to an actuator wins. Aeolus yields control for 30 minutes, and a configurable confirmation delay keeps flappy cloud devices such as LG ThinQ from triggering false overrides.
+- Commands are confirmed. If a device does not report the on or off state Aeolus asked for, the command is re-sent, after 1 minute and then at growing intervals up to 15, until it does. One lost command can neither leave a room unventilated nor leave a fan running.
 - The **Status reason** sensor states in plain language why Aeolus is acting or holding. Every decision also appears in the Logbook and in a durable action history in diagnostics.
 - Configuration is entirely in the UI. You can add and remove spaces and actuators live, without a reload.
 - The integration is event-driven, has no external dependencies, passes `mypy --strict`, and declares Platinum on the Home Assistant integration quality scale.
@@ -131,7 +132,7 @@ Per manager (the single Aeolus device):
 | --- | --- | --- |
 | `switch` | **Management** | Master on/off for all Aeolus control. *(config)* |
 
-Every operator-relevant decision fires an `aeolus_action` event, appears in the Logbook in plain language, and is kept in an action history that survives restarts and ships in the diagnostics download. That covers actuator on and off with the driving space and tier, override yields, veto engage and clear, and runtime caps.
+Every operator-relevant decision fires an `aeolus_action` event, appears in the Logbook in plain language, and is kept in an action history that survives restarts and ships in the diagnostics download. That covers actuator on and off with the driving space and tier, override yields, veto engage and clear with the spaces affected, runtime caps, and commands that had to be re-sent.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/jasonjhofmann/aeolus/main/docs/images/device-page.png" alt="A space's device page: controls, sensors, per-metric manage switches, diagnostics, and an activity log of Aeolus decisions" width="850">
@@ -221,7 +222,8 @@ entities:
 - **A fan or vent isn't turning on.** Check these in order: the **Management** switch is on, the space's **Mode** is `Manage`, and for multi-metric spaces the relevant **Manage** switch is on. The **Status reason** sensor states the exact cause.
 - **Reason says the sensor is unavailable or stale.** The space's CO₂ sources are unavailable, or haven't reported a usable value within the freshness window, so Aeolus suspends control until they return. Confirm the source entity exists and is updating.
 - **Reason says manual override.** Aeolus saw the actuator change to a state it didn't command, so it yields for 30 minutes. For cloud devices that briefly flap through unavailable and off (for example, LG ThinQ), set the actuator's **Manual-override confirmation delay** to about 2 minutes.
-- **Reason says outdoor-air quality veto.** The configured outdoor PM sensor is above the veto threshold, so outdoor-air ventilation is blocked. You can assign a filtered intake (raise the actuator's filter efficiency) or relax the threshold.
+- **Reason says outdoor-air quality veto.** The configured outdoor PM sensor is above the veto threshold, so outdoor-air ventilation is blocked. You can assign a filtered intake (raise the actuator's filter efficiency) or relax the threshold. Each space has its own threshold, so one actuator can be blocked for one space and free for another; the Logbook entry and the diagnostics field `outdoor_air_vetoed_spaces` name the spaces affected.
+- **Logbook says a device did not turn on (or off) and the command was re-sent.** The device did not report the state Aeolus asked for, so Aeolus sent the command again and keeps doing so until the device responds: after 1 minute, then 2, 4, and 8, then every 15. An occasional entry is a lost command that recovered by itself. "Still not on after 4 attempts" means the device is not responding; check its connection. For a device whose state is slow to update, set the actuator's **Manual-override confirmation delay**, which is also how long Aeolus waits before the first re-send.
 - **A configured sensor or actuator was deleted or renamed.** Aeolus raises a repair issue under **Settings > Repairs** naming the missing entity. Reconfigure the affected space or actuator to point at the new entity.
 - **The fan turns off on its own.** If the load has an internal auto-off timer while its switch keeps reporting `on`, set the actuator's **Re-arm interval** so Aeolus re-sends the on command periodically.
 - **Why did it do that?** Open the Logbook, where every Aeolus decision is logged with its cause, or download diagnostics for the full action history and per-space state.
